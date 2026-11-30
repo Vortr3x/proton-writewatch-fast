@@ -1,0 +1,1422 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3efac71e..4fd87119 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -293,7 +293,11 @@ static const BYTE VIRTUAL_Win32Flags[16] =
+ };
+ 
+ static struct wine_rb_tree views_tree;
+-static pthread_mutex_t virtual_mutex;
++#ifdef PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP
++static pthread_rwlock_t virtual_rwlock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
++#else
++static pthread_rwlock_t virtual_rwlock = PTHREAD_RWLOCK_INITIALIZER;
++#endif
+ 
+ static const UINT page_shift = 12;
+ static const UINT_PTR page_mask = 0xfff;
+@@ -338,6 +342,90 @@ static void **next_free_teb;
+ static int teb_block_pos;
+ static struct list teb_list = LIST_INIT( teb_list );
+ 
++/* Per-thread recursion counters, also used by the signal handlers. */
++static __thread int virtual_read_depth;
++static __thread int virtual_write_depth;
++
++static inline void virtual_enter_read_section( sigset_t *sigset )
++{
++    if (virtual_write_depth || virtual_read_depth)
++    {
++        virtual_read_depth++;
++        return;
++    }
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    pthread_rwlock_rdlock( &virtual_rwlock );
++    virtual_read_depth = 1;
++}
++
++static inline void virtual_leave_read_section( sigset_t *sigset )
++{
++    if (virtual_read_depth > 1 || virtual_write_depth)
++    {
++        virtual_read_depth--;
++        return;
++    }
++    virtual_read_depth = 0;
++    pthread_rwlock_unlock( &virtual_rwlock );
++    pthread_sigmask( SIG_SETMASK, sigset, NULL );
++}
++
++static inline void virtual_enter_write_section( sigset_t *sigset )
++{
++    if (virtual_write_depth)
++    {
++        virtual_write_depth++;
++        return;
++    }
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    pthread_rwlock_wrlock( &virtual_rwlock );
++    virtual_write_depth = 1;
++}
++
++static inline void virtual_leave_write_section( sigset_t *sigset )
++{
++    if (virtual_write_depth > 1)
++    {
++        virtual_write_depth--;
++        return;
++    }
++    virtual_write_depth = 0;
++    pthread_rwlock_unlock( &virtual_rwlock );
++    pthread_sigmask( SIG_SETMASK, sigset, NULL );
++}
++
++/* A signal handler can interrupt a thread that already owns the lock.  Taking
++ * the write lock again would deadlock, so use it only when nobody owns the
++ * lock; otherwise keep the lock already held (or use a read lock) and rely on
++ * the atomic page-protection updates below. */
++static inline BOOL virtual_signal_lock(void)
++{
++    if (virtual_write_depth || virtual_read_depth) return FALSE;
++    if (!pthread_rwlock_trywrlock( &virtual_rwlock ))
++    {
++        virtual_write_depth = 1;
++        return TRUE;
++    }
++    if (!pthread_rwlock_rdlock( &virtual_rwlock ))
++    {
++        virtual_read_depth = 1;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static inline void virtual_signal_unlock( BOOL locked )
++{
++    if (!locked) return;
++    if (virtual_write_depth) virtual_write_depth = 0;
++    else virtual_read_depth = 0;
++    pthread_rwlock_unlock( &virtual_rwlock );
++}
++
++static NTSTATUS allocate_virtual_memory_locked( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
++                                                ULONG_PTR limit_low, ULONG_PTR limit_high,
++                                                ULONG_PTR align, ULONG attributes );
++
+ #define ROUND_ADDR(addr,mask) ((void *)((UINT_PTR)(addr) & ~(UINT_PTR)(mask)))
+ #define ROUND_SIZE(addr,size,mask) (((SIZE_T)(size) + ((UINT_PTR)(addr) & (mask)) + (mask)) & ~(UINT_PTR)(mask))
+ 
+@@ -410,6 +498,115 @@ void *anon_mmap_alloc( size_t size, int prot )
+     return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+ }
+ 
++/* Compact sorted table of MEM_WRITE_WATCH views protected by its own rwlock.
++ * Lock order is strictly virtual_rwlock (write) -> ww_rwlock (write); fast-path
++ * NtGetWriteWatch / NtResetWriteWatch acquire only ww_rwlock (read) so
++ * ioctl(PAGEMAP_SCAN) never blocks NtProtectVirtualMemory or NtMapViewOfSection. */
++struct ww_range
++{
++    const char *base;
++    const char *end;
++};
++
++#define WW_STATIC_CAP 4096
++static pthread_rwlock_t ww_rwlock = PTHREAD_RWLOCK_INITIALIZER;
++static struct ww_range ww_static_ranges[WW_STATIC_CAP];
++static struct ww_range *ww_ranges = ww_static_ranges;
++static size_t ww_count = 0;
++static size_t ww_capacity = WW_STATIC_CAP;
++
++static size_t ww_lower_bound( const char *base )
++{
++    size_t lo = 0, hi = ww_count;
++    while (lo < hi)
++    {
++        size_t mid = lo + (hi - lo) / 2;
++        if (ww_ranges[mid].base < base) lo = mid + 1;
++        else hi = mid;
++    }
++    return lo;
++}
++
++static void ww_add_view( const struct file_view *view )
++{
++    const char *base, *end;
++    size_t idx;
++
++    if (!(view->protect & VPROT_WRITEWATCH)) return;
++    base = view->base;
++    end = base + view->size;
++
++    pthread_rwlock_wrlock( &ww_rwlock );
++    idx = ww_lower_bound( base );
++    if (idx < ww_count && ww_ranges[idx].base == base)
++    {
++        ww_ranges[idx].end = end;
++        pthread_rwlock_unlock( &ww_rwlock );
++        return;
++    }
++    if (ww_count == ww_capacity)
++    {
++        size_t new_cap = ww_capacity * 2;
++        size_t new_bytes = ROUND_SIZE( 0, new_cap * sizeof(struct ww_range), host_page_mask );
++        struct ww_range *grown = anon_mmap_alloc( new_bytes, PROT_READ | PROT_WRITE );
++        if (grown != MAP_FAILED)
++        {
++            memcpy( grown, ww_ranges, ww_count * sizeof(struct ww_range) );
++            if (ww_ranges != ww_static_ranges)
++                munmap( ww_ranges, ROUND_SIZE( 0, ww_capacity * sizeof(struct ww_range), host_page_mask ) );
++            ww_ranges = grown;
++            ww_capacity = new_bytes / sizeof(struct ww_range);
++        }
++        else
++        {
++            pthread_rwlock_unlock( &ww_rwlock );
++            return;
++        }
++    }
++    if (idx < ww_count)
++        memmove( &ww_ranges[idx + 1], &ww_ranges[idx], (ww_count - idx) * sizeof(struct ww_range) );
++    ww_ranges[idx].base = base;
++    ww_ranges[idx].end = end;
++    ww_count++;
++    pthread_rwlock_unlock( &ww_rwlock );
++}
++
++static void ww_remove_view( const struct file_view *view )
++{
++    const char *base;
++    size_t idx;
++
++    if (!(view->protect & VPROT_WRITEWATCH)) return;
++    base = view->base;
++
++    pthread_rwlock_wrlock( &ww_rwlock );
++    idx = ww_lower_bound( base );
++    if (idx < ww_count && ww_ranges[idx].base == base)
++    {
++        ww_count--;
++        if (idx < ww_count)
++            memmove( &ww_ranges[idx], &ww_ranges[idx + 1], (ww_count - idx) * sizeof(struct ww_range) );
++    }
++    pthread_rwlock_unlock( &ww_rwlock );
++}
++
++static inline BOOL ww_contains( const void *addr, size_t size )
++{
++    const char *base = addr;
++    const char *end = base + size;
++    size_t lo = 0, hi = ww_count;
++
++    if (end < base) return FALSE;
++    while (lo < hi)
++    {
++        size_t mid = lo + (hi - lo) / 2;
++        if (ww_ranges[mid].base <= base) lo = mid + 1;
++        else hi = mid;
++    }
++    if (!lo) return FALSE;
++    return ww_ranges[lo - 1].base <= base && end <= ww_ranges[lo - 1].end;
++}
++
+ #ifdef USE_UFFD_WRITEWATCH
+ static void kernel_writewatch_init(void)
+ {
+@@ -491,7 +688,7 @@ static void kernel_writewatch_register_range( struct file_view *view, void *base
+ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
+ {
+     struct pm_scan_arg arg = { 0 };
+-    struct page_region rgns[256];
++    struct page_region rgns[2048];
+     SIZE_T buffer_len = *count;
+     char *addr, *next_addr;
+     int rgn_count, i;
+@@ -700,7 +897,7 @@ static int mmap_is_in_reserved_area( void *addr, SIZE_T size )
+  *           unmap_area_above_user_limit
+  *
+  * Unmap memory that's above the user space limit, by replacing it with an empty mapping,
+- * and return the remaining size below the limit. virtual_mutex must be held by caller.
++ * and return the remaining size below the limit. virtual_rwlock must be held by caller.
+  */
+ static size_t unmap_area_above_user_limit( void *addr, size_t size )
+ {
+@@ -958,13 +1155,13 @@ void *get_builtin_so_handle( void *module )
+     void *ret = NULL;
+     struct builtin_module *builtin;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if ((builtin = get_builtin_module( module )))
+     {
+         ret = builtin->handle;
+         if (ret) builtin->refcount++;
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return ret;
+ }
+ 
+@@ -1014,7 +1211,7 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
+     struct builtin_module *builtin;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if ((builtin = get_builtin_module( module )))
+     {
+         if (builtin->unix_path && !builtin->unix_handle)
+@@ -1026,7 +1223,7 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
+         }
+         if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs );
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -1040,7 +1237,7 @@ NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
+     NTSTATUS status = STATUS_SUCCESS;
+     struct builtin_module *builtin;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if ((builtin = get_builtin_module( module )))
+     {
+         if (!builtin->unix_path) builtin->unix_path = strdup( name );
+@@ -1051,7 +1248,7 @@ NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
+             builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
+         }
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -1254,9 +1451,9 @@ static BYTE get_page_vprot( const void *addr )
+ #ifdef _WIN64
+     if ((idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+     if (!pages_vprot[idx >> pages_vprot_shift]) return 0;
+-    return pages_vprot[idx >> pages_vprot_shift][idx & pages_vprot_mask];
++    return __atomic_load_n( &pages_vprot[idx >> pages_vprot_shift][idx & pages_vprot_mask], __ATOMIC_RELAXED );
+ #else
+-    return pages_vprot[idx];
++    return __atomic_load_n( &pages_vprot[idx], __ATOMIC_RELAXED );
+ #endif
+ }
+ 
+@@ -1280,7 +1477,8 @@ static BYTE get_host_page_vprot( const void *addr )
+ #else
+     vprot_ptr = pages_vprot + idx;
+ #endif
+-    for (i = 0; i < host_page_size / page_size; i++) vprot |= vprot_ptr[i];
++    for (i = 0; i < host_page_size / page_size; i++)
++        vprot |= __atomic_load_n( &vprot_ptr[i], __ATOMIC_RELAXED );
+     return vprot;
+ }
+ 
+@@ -1314,13 +1512,14 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+ #else
+     vprot_ptr = pages_vprot + curr_idx;
+ #endif
+-    *vprot = *vprot_ptr;
++    *vprot = __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED );
+ 
+     /* Page count page table is at least the multiples of sizeof(UINT_PTR)
+      * so we don't have to worry about crossing the boundary on unaligned idx values. */
+ 
+     for (; curr_idx < aligned_start_idx; ++curr_idx, ++vprot_ptr)
+-        if ((*vprot ^ *vprot_ptr) & mask) return (curr_idx - start_idx) << page_shift;
++        if ((*vprot ^ __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED )) & mask)
++            return (curr_idx - start_idx) << page_shift;
+ 
+     vprot_word = word_from_byte * *vprot;
+     mask_word = word_from_byte * mask;
+@@ -1329,10 +1528,10 @@ static SIZE_T get_vprot_range_size( char *base, SIZE_T size, BYTE mask, BYTE *vp
+ #ifdef _WIN64
+         if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
+ #endif
+-        if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
++        if ((vprot_word ^ __atomic_load_n( (const UINT_PTR *)vprot_ptr, __ATOMIC_RELAXED )) & mask_word)
+         {
+             for (; curr_idx < end_idx; ++curr_idx, ++vprot_ptr)
+-                if ((*vprot ^ *vprot_ptr) & mask) break;
++                if ((*vprot ^ __atomic_load_n( vprot_ptr, __ATOMIC_RELAXED )) & mask) break;
+             return (curr_idx - start_idx) << page_shift;
+         }
+     }
+@@ -1384,6 +1583,55 @@ static void set_page_vprot_bits( const void *addr, size_t size, BYTE set, BYTE c
+ #endif
+ }
+ 
++/***********************************************************************
++ *           set_page_vprot_bits_atomic
++ *
++ * Same as set_page_vprot_bits, but safe against concurrent readers such as
++ * the SIGSEGV handler.  Returns TRUE if any protection byte was changed.
++ */
++static BOOL set_page_vprot_bits_atomic( const void *addr, size_t size, BYTE set, BYTE clear )
++{
++    size_t idx = (size_t)addr >> page_shift;
++    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
++    BOOL changed = FALSE;
++
++#ifdef _WIN64
++    for ( ; idx < end; idx++)
++    {
++        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++        BYTE old = __atomic_load_n( ptr, __ATOMIC_RELAXED ), val;
++
++        for (;;)
++        {
++            val = (old & ~clear) | set;
++            if (val == old) break;
++            if (__atomic_compare_exchange_n( ptr, &old, val, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++            {
++                changed = TRUE;
++                break;
++            }
++        }
++    }
++#else
++    for ( ; idx < end; idx++)
++    {
++        BYTE *ptr = pages_vprot + idx;
++        BYTE old = __atomic_load_n( ptr, __ATOMIC_RELAXED ), val;
++
++        for (;;)
++        {
++            val = (old & ~clear) | set;
++            if (val == old) break;
++            if (__atomic_compare_exchange_n( ptr, &old, val, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++            {
++                changed = TRUE;
++                break;
++            }
++        }
++    }
++#endif
++    return changed;
++}
+ 
+ /***********************************************************************
+  *           set_page_vprot_exec_write_protect
+@@ -1400,9 +1648,18 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
+     for ( ; idx < end; idx++)
+     {
+         BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
+-        if (!is_vprot_exec_write( *ptr )) continue;
+-        *ptr |= VPROT_WRITEWATCH;
+-        ret = TRUE;
++        BYTE old = __atomic_load_n( ptr, __ATOMIC_RELAXED ), val;
++
++        for (;;)
++        {
++            if (!is_vprot_exec_write( old ) || (old & VPROT_WRITEWATCH)) break;
++            val = old | VPROT_WRITEWATCH;
++            if (__atomic_compare_exchange_n( ptr, &old, val, FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++            {
++                ret = TRUE;
++                break;
++            }
++        }
+     }
+ #endif
+     return ret;
+@@ -1589,12 +1846,12 @@ static void VIRTUAL_Dump(void)
+     struct file_view *view;
+ 
+     TRACE( "Dump of all virtual memory views:\n" );
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+     WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+     {
+         dump_view( view );
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+ }
+ #endif
+ 
+@@ -1649,7 +1906,7 @@ static void dump_memory_statistics(void)
+ /***********************************************************************
+  *           find_view
+  *
+- * Find the view containing a given address. virtual_mutex must be held by caller.
++ * Find the view containing a given address. virtual_rwlock must be held by caller.
+  *
+  * PARAMS
+  *      addr  [I] Address
+@@ -1691,7 +1948,7 @@ static inline BOOL is_write_watch_range( const void *addr, size_t size )
+  *           find_view_range
+  *
+  * Find the first view overlapping at least part of the specified range.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static struct file_view *find_view_range( const void *addr, size_t size )
+ {
+@@ -1767,7 +2024,7 @@ static void* try_map_free_area( struct alloc_area *area, void *base, void *end,
+  *           remove_reserved_area
+  *
+  * Remove a reserved area from the list maintained by libwine.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static void remove_reserved_area( void *addr, size_t size )
+ {
+@@ -1796,7 +2053,7 @@ static void remove_reserved_area( void *addr, size_t size )
+  *           unmap_area
+  *
+  * Unmap an area, or simply replace it by an empty mapping if it is
+- * in a reserved area. virtual_mutex must be held by caller.
++ * in a reserved area. virtual_rwlock must be held by caller.
+  */
+ static void unmap_area( void *start, size_t size )
+ {
+@@ -1837,7 +2094,7 @@ static void unmap_area( void *start, size_t size )
+ /***********************************************************************
+  *           alloc_view
+  *
+- * Allocate a new view. virtual_mutex must be held by caller.
++ * Allocate a new view. virtual_rwlock must be held by caller.
+  */
+ static struct file_view *alloc_view(void)
+ {
+@@ -1861,7 +2118,7 @@ static struct file_view *alloc_view(void)
+ /***********************************************************************
+  *           free_view
+  *
+- * Free memory for view structure. virtual_mutex must be held by caller.
++ * Free memory for view structure. virtual_rwlock must be held by caller.
+  */
+ static void free_view( struct file_view *view )
+ {
+@@ -1873,10 +2130,11 @@ static void free_view( struct file_view *view )
+ /***********************************************************************
+  *           unregister_view
+  *
+- * Remove view from the tree and update free ranges. virtual_mutex must be held by caller.
++ * Remove view from the tree and update free ranges. virtual_rwlock must be held by caller.
+  */
+ static void unregister_view( struct file_view *view )
+ {
++    ww_remove_view( view );
+     free_ranges_remove_view( view );
+     wine_rb_remove( &views_tree, &view->entry );
+ }
+@@ -1885,10 +2143,11 @@ static void unregister_view( struct file_view *view )
+ /***********************************************************************
+  *           delete_view
+  *
+- * Deletes a view. virtual_mutex must be held by caller.
++ * Deletes a view. virtual_rwlock must be held by caller.
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
++    ww_remove_view( view );
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     set_page_vprot( view->base, view->size, 0 );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+@@ -1900,19 +2159,20 @@ static void delete_view( struct file_view *view ) /* [in] View */
+ /***********************************************************************
+  *           register_view
+  *
+- * Add view to the tree and update free ranges. virtual_mutex must be held by caller.
++ * Add view to the tree and update free ranges. virtual_rwlock must be held by caller.
+  */
+ static void register_view( struct file_view *view )
+ {
+     wine_rb_put( &views_tree, view->base, &view->entry );
+     free_ranges_insert_view( view );
++    ww_add_view( view );
+ }
+ 
+ 
+ /***********************************************************************
+  *           create_view
+  *
+- * Create a view. virtual_mutex must be held by caller.
++ * Create a view. virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t size, unsigned int vprot )
+ {
+@@ -1949,8 +2209,8 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
+     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
+     set_page_vprot( base, size, vprot );
+ 
+-    register_view( view );
+     kernel_writewatch_register_range( view, view->base, view->size );
++    register_view( view );
+ 
+     *view_ret = view;
+     return STATUS_SUCCESS;
+@@ -2163,7 +2423,7 @@ static void reset_write_watches( void *base, SIZE_T size )
+         if (!enable_write_exceptions) return;
+         if (!set_page_vprot_exec_write_protect( base, size )) return;
+     }
+-    else set_page_vprot_bits( base, size, VPROT_WRITEWATCH, 0 );
++    else if (!set_page_vprot_bits_atomic( base, size, VPROT_WRITEWATCH, 0 )) return;
+ 
+     mprotect_range( base, size, 0, 0 );
+ }
+@@ -2409,7 +2669,7 @@ static void *alloc_free_area( char *limit_low, char *limit_high, size_t size, BO
+  *           map_fixed_area
+  *
+  * Map a memory area at a fixed address.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
+ {
+@@ -2476,7 +2736,7 @@ static void clear_native_views(void)
+  *           map_view
+  *
+  * Create a view and mmap the corresponding memory area.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+                           unsigned int alloc_type, unsigned int vprot,
+@@ -2561,7 +2821,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+  *           map_file_into_view
+  *
+  * Wrapper for mmap() to map a file into a view, falling back to read if mmap fails.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start, size_t size,
+                                     off_t offset, unsigned int vprot, BOOL removable )
+@@ -2666,7 +2926,7 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+                 if (reply->committed)
+                 {
+                     *vprot |= VPROT_COMMITTED;
+-                    set_page_vprot_bits( base, size, VPROT_COMMITTED, 0 );
++                    set_page_vprot_bits_atomic( base, size, VPROT_COMMITTED, 0 );
+                 }
+             }
+         }
+@@ -2684,7 +2944,7 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+  *           decommit_pages
+  *
+  * Decommit some pages of a given view.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size )
+ {
+@@ -2697,9 +2957,11 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+     }
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
++    if (view->protect & VPROT_WRITEWATCH) pthread_rwlock_wrlock( &ww_rwlock );
+     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
++    if (view->protect & VPROT_WRITEWATCH) pthread_rwlock_unlock( &ww_rwlock );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2708,7 +2970,7 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+  *           remove_pages_from_view
+  *
+  * Remove some pages of a given view.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size_t size )
+ {
+@@ -2756,7 +3018,7 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
+  *           free_pages_preserve_placeholder
+  *
+  * Turn pages of a given view into a placeholder.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *base, size_t size )
+ {
+@@ -2793,7 +3055,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+  *           free_pages
+  *
+  * Free some pages of a given view.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+ {
+@@ -2842,7 +3104,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
+  *           coalesce_placeholders
+  *
+  * Coalesce placeholder views.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS coalesce_placeholders( struct file_view *view, char *base, size_t size )
+ {
+@@ -3254,7 +3516,7 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
+  *           map_image_into_view
+  *
+  * Map an executable (PE format) image into an existing view.
+- * virtual_mutex must be held by caller.
++ * virtual_rwlock must be held by caller.
+  */
+ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+                                      struct pe_image_info *image_info, USHORT machine,
+@@ -3652,7 +3914,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+         SERVER_END_REQ;
+     }
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+ 
+     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type );
+     if (status) goto done;
+@@ -3689,7 +3951,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+     else delete_view( view );
+ 
+ done:
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     if (needs_close) close( unix_fd );
+     if (shared_needs_close) close( shared_fd );
+     return status;
+@@ -3796,7 +4058,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+ 
+     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+     if (res) goto done;
+@@ -3830,7 +4092,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     else delete_view( view );
+ 
+ done:
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     if (needs_close) close( unix_handle );
+     TRACE("status %#x.\n", res);
+     return res;
+@@ -3883,15 +4145,9 @@ void virtual_init(void)
+     const char *preload;
+     size_t size;
+     int i;
+-    pthread_mutexattr_t attr;
+ 
+     if (r_debug && (wine_r_debug = *r_debug)) r_debug_set_state( RT_CONSISTENT );
+ 
+-    pthread_mutexattr_init( &attr );
+-    pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+-    pthread_mutex_init( &virtual_mutex, &attr );
+-    pthread_mutexattr_destroy( &attr );
+-
+ #ifdef __aarch64__
+     host_page_size = sysconf( _SC_PAGESIZE );
+     host_page_mask = host_page_size - 1;
+@@ -4110,7 +4366,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+     void *base = wine_server_get_ptr( info->base );
+     int i;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     status = create_view( &view, base, size, SEC_IMAGE | SEC_FILE | VPROT_SYSTEM |
+                           VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
+     if (!status)
+@@ -4147,7 +4403,7 @@ NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_nam
+         }
+         else delete_view( view );
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ 
+     return status;
+ }
+@@ -4322,7 +4578,7 @@ NTSTATUS virtual_alloc_teb( TEB **ret_teb )
+     NTSTATUS status = STATUS_SUCCESS;
+     SIZE_T block_size = signal_stack_mask + 1;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (next_free_teb)
+     {
+         ptr = next_free_teb;
+@@ -4335,18 +4591,19 @@ NTSTATUS virtual_alloc_teb( TEB **ret_teb )
+         {
+             SIZE_T total = 32 * block_size;
+ 
+-            if ((status = NtAllocateVirtualMemory( NtCurrentProcess(), &ptr, user_space_wow_limit,
+-                                                   &total, MEM_RESERVE, PAGE_READWRITE )))
++            if ((status = allocate_virtual_memory_locked( &ptr, &total, MEM_RESERVE, PAGE_READWRITE,
++                                                          0, get_zero_bits_limit( user_space_wow_limit ),
++                                                          0, 0 )))
+             {
+-                server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++                virtual_leave_write_section( &sigset );
+                 return status;
+             }
+             teb_block = ptr;
+             teb_block_pos = 32;
+         }
+         ptr = ((char *)teb_block + --teb_block_pos * block_size);
+-        NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&ptr, 0, &block_size,
+-                                 MEM_COMMIT, PAGE_READWRITE );
++        allocate_virtual_memory_locked( (void **)&ptr, &block_size, MEM_COMMIT, PAGE_READWRITE,
++                                        0, 0, 0, 0 );
+     }
+     *ret_teb = teb = init_teb( ptr, is_wow64() );
+ 
+@@ -4355,7 +4612,7 @@ NTSTATUS virtual_alloc_teb( TEB **ret_teb )
+         *(void **)ptr = next_free_teb;
+         next_free_teb = ptr;
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -4394,14 +4651,14 @@ void virtual_free_teb( TEB *teb )
+         NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
+     }
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     signal_free_thread( teb );
+     list_remove( &thread_data->entry );
+     ptr = teb;
+     if (!is_win64) ptr = (char *)ptr - teb_offset;
+     *(void **)ptr = next_free_teb;
+     next_free_teb = ptr;
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ }
+ 
+ 
+@@ -4510,10 +4767,10 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, LDT_ENTRY entry1, ULONG sel2, LDT_E
+     if (is_win64 && !is_wow64()) return STATUS_NOT_IMPLEMENTED;
+     if (sel1 >> 16 || sel2 >> 16) return STATUS_INVALID_LDT_DESCRIPTOR;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (sel1) ldt_update_entry( sel1, entry1 );
+     if (sel2) ldt_update_entry( sel2, entry2 );
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -4541,7 +4798,7 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
+ 
+     if (index < TLS_MINIMUM_AVAILABLE)
+     {
+-        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        virtual_enter_write_section( &sigset );
+         LIST_FOR_EACH_ENTRY( thread_data, &teb_list, struct ntdll_thread_data, entry )
+         {
+             TEB *teb = CONTAINING_RECORD( thread_data, TEB, GdiTebBatch );
+@@ -4552,14 +4809,14 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
+ #endif
+             teb->TlsSlots[index] = 0;
+         }
+-        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        virtual_leave_write_section( &sigset );
+     }
+     else
+     {
+         index -= TLS_MINIMUM_AVAILABLE;
+         if (index >= 8 * sizeof(peb->TlsExpansionBitmapBits)) return STATUS_INVALID_PARAMETER;
+ 
+-        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++        virtual_enter_write_section( &sigset );
+         LIST_FOR_EACH_ENTRY( thread_data, &teb_list, struct ntdll_thread_data, entry )
+         {
+             TEB *teb = CONTAINING_RECORD( thread_data, TEB, GdiTebBatch );
+@@ -4574,7 +4831,7 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
+ #endif
+             if (teb->TlsExpansionSlots) teb->TlsExpansionSlots[index] = 0;
+         }
+-        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++        virtual_leave_write_section( &sigset );
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -4659,7 +4916,7 @@ NTSTATUS virtual_set_tls_information( PROCESS_TLS_INFORMATION *t )
+     unsigned int idx = 0;
+     sigset_t sigset;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     LIST_FOR_EACH_ENTRY_REV( thread_data, &teb_list, struct ntdll_thread_data, entry )
+     {
+         TEB *teb = CONTAINING_RECORD( thread_data, TEB, GdiTebBatch );
+@@ -4667,7 +4924,7 @@ NTSTATUS virtual_set_tls_information( PROCESS_TLS_INFORMATION *t )
+         if (idx == t->ThreadDataCount) break;
+         if ((ret = virtual_set_tls_information_teb( t, &idx, teb ))) break;
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return ret;
+ }
+ 
+@@ -4690,7 +4947,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+     if (size < 1024 * 1024) size = 1024 * 1024;  /* Xlib needs a large stack */
+     size = ROUND_SIZE( 0, size, granularity_mask );
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+ 
+     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                        limit_low, limit_high, 0 );
+@@ -4723,7 +4980,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
+     stack->StackBase = (char *)view->base + view->size;
+     stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+ done:
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -4852,17 +5109,17 @@ static NTSTATUS grow_thread_stack( char *page, struct thread_stack_info *stack_i
+ {
+     NTSTATUS ret = 0;
+ 
+-    set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
++    set_page_vprot_bits_atomic( page, host_page_size, VPROT_COMMITTED, VPROT_GUARD );
+     mprotect_range( page, host_page_size, 0, 0 );
+     if (page >= stack_info->start + host_page_size + stack_info->guaranteed)
+     {
+-        set_page_vprot_bits( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
++        set_page_vprot_bits_atomic( page - host_page_size, host_page_size, VPROT_COMMITTED | VPROT_GUARD, 0 );
+         mprotect_range( page - host_page_size, host_page_size, 0, 0 );
+     }
+     else  /* inside guaranteed space -> overflow exception */
+     {
+         page = stack_info->start + host_page_size;
+-        set_page_vprot_bits( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
++        set_page_vprot_bits_atomic( page, stack_info->guaranteed, VPROT_COMMITTED, VPROT_GUARD );
+         mprotect_range( page, stack_info->guaranteed, 0, 0 );
+         ret = STATUS_STACK_OVERFLOW;
+     }
+@@ -4886,8 +5143,9 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+     void *addr = (void *)rec->ExceptionInformation[1];
+     char *page = ROUND_ADDR( addr, host_page_mask );
+     BYTE vprot;
++    BOOL locked;
+ 
+-    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++    locked = virtual_signal_lock();
+     vprot = get_host_page_vprot( page );
+ 
+ #ifdef __APPLE__
+@@ -4904,7 +5162,7 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+         struct thread_stack_info stack_info;
+         if (!is_inside_thread_stack( page, &stack_info ))
+         {
+-            set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
++            set_page_vprot_bits_atomic( page, host_page_size, 0, VPROT_GUARD );
+             mprotect_range( page, host_page_size, 0, 0 );
+             ret = STATUS_GUARD_PAGE_VIOLATION;
+         }
+@@ -4922,7 +5180,7 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+             }
+             else
+             {
+-                set_page_vprot_bits( page, host_page_size, 0, VPROT_WRITEWATCH );
++                set_page_vprot_bits_atomic( page, host_page_size, 0, VPROT_WRITEWATCH );
+                 mprotect_range( page, host_page_size, 0, 0 );
+             }
+         }
+@@ -4933,7 +5191,7 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+                 ret = STATUS_SUCCESS;
+         }
+     }
+-    mutex_unlock( &virtual_mutex );
++    virtual_signal_unlock( locked );
+     rec->ExceptionCode = ret;
+     return ret;
+ }
+@@ -4973,13 +5231,15 @@ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *r
+     else if (stack < stack_info.limit)
+     {
+         char *page = ROUND_ADDR( stack, host_page_mask );
+-        mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++        BOOL locked;
++
++        locked = virtual_signal_lock();
+         if ((get_host_page_vprot( page ) & VPROT_GUARD) && grow_thread_stack( page, &stack_info ))
+         {
+             rec->ExceptionCode = STATUS_STACK_OVERFLOW;
+             rec->NumberParameters = 0;
+         }
+-        mutex_unlock( &virtual_mutex );
++        virtual_signal_unlock( locked );
+     }
+ #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
+     VALGRIND_MAKE_MEM_UNDEFINED( stack, size );
+@@ -5028,14 +5288,14 @@ unsigned int virtual_locked_server_call( void *req_ptr )
+ 
+     if (!size) return wine_server_call( req_ptr );
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!(ret = check_write_access( addr, size, &has_write_watch )))
+     {
+         ret = server_call_unlocked( req );
+         if (has_write_watch) update_write_watches( addr, size, wine_server_reply_size( req ));
+     }
+     else memset( &req->u.reply, 0, sizeof(req->u.reply) );
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return ret;
+ }
+ 
+@@ -5052,14 +5312,14 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
+     ssize_t ret = read( fd, addr, size );
+     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+     {
+         ret = read( fd, addr, size );
+         err = errno;
+         if (has_write_watch) update_write_watches( addr, size, max( 0, ret ));
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     errno = err;
+     return ret;
+ }
+@@ -5077,14 +5337,14 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
+     ssize_t ret = pread( fd, addr, size, offset );
+     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!check_write_access( addr, size, &has_write_watch ))
+     {
+         ret = pread( fd, addr, size, offset );
+         err = errno;
+         if (has_write_watch) update_write_watches( addr, size, max( 0, ret ));
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     errno = err;
+     return ret;
+ }
+@@ -5103,7 +5363,7 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
+     ssize_t ret = recvmsg( fd, hdr, flags );
+     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     for (i = 0; i < hdr->msg_iovlen; i++)
+         if (check_write_access( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, &has_write_watch ))
+             break;
+@@ -5115,7 +5375,7 @@ ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
+     if (has_write_watch)
+         while (i--) update_write_watches( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, 0 );
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     errno = err;
+     return ret;
+ }
+@@ -5130,10 +5390,10 @@ BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size )
+     BOOL ret = FALSE;
+     sigset_t sigset;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+     if ((view = find_view( addr, size )))
+         ret = !(view->protect & VPROT_SYSTEM);  /* system views are not visible to the app */
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+     return ret;
+ }
+ 
+@@ -5220,7 +5480,7 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
+ 
+     if (!size) return 0;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+     if ((view = find_view( addr, size )))
+     {
+         if (!(view->protect & VPROT_SYSTEM))
+@@ -5236,7 +5496,7 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
+             }
+         }
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+     return bytes_read;
+ }
+ 
+@@ -5256,13 +5516,13 @@ NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZ
+ 
+     if (!size) return STATUS_SUCCESS;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!(ret = check_write_access( addr, size, &has_write_watch )))
+     {
+         memcpy( addr, buffer, size );
+         if (has_write_watch) update_write_watches( addr, size, size );
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return ret;
+ }
+ 
+@@ -5277,7 +5537,7 @@ void virtual_set_force_exec( BOOL enable )
+     struct file_view *view;
+     sigset_t sigset;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!force_exec_prot != !enable)  /* change all existing views */
+     {
+         force_exec_prot = enable;
+@@ -5295,7 +5555,7 @@ void virtual_set_force_exec( BOOL enable )
+             mprotect_range( view->base, view->size, commit, 0 );
+         }
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ }
+ 
+ 
+@@ -5307,7 +5567,7 @@ void virtual_enable_write_exceptions( BOOL enable )
+     struct file_view *view;
+     sigset_t sigset;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!enable_write_exceptions && enable)  /* change all existing views */
+     {
+         WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+@@ -5315,7 +5575,7 @@ void virtual_enable_write_exceptions( BOOL enable )
+                 mprotect_range( view->base, view->size, 0, 0 );
+     }
+     enable_write_exceptions = enable;
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ }
+ 
+ 
+@@ -5418,15 +5678,14 @@ void virtual_set_large_address_space(void)
+  *
+  * NtAllocateVirtualMemory[Ex] implementation.
+  */
+-static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
+-                                         ULONG_PTR limit_low, ULONG_PTR limit_high,
+-                                         ULONG_PTR align, ULONG attributes )
++static NTSTATUS allocate_virtual_memory_locked( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
++                                                ULONG_PTR limit_low, ULONG_PTR limit_high,
++                                                ULONG_PTR align, ULONG attributes )
+ {
+     void *base;
+     unsigned int vprot;
+     BOOL is_dos_memory = FALSE;
+     struct file_view *view;
+-    sigset_t sigset;
+     SIZE_T size = *size_ptr;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+@@ -5472,8 +5731,6 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ 
+     /* Reserve the memory */
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+-
+     if ((type & MEM_RESERVE) || !base)
+     {
+         if (!(status = get_vprot_flags( protect, &vprot, FALSE )))
+@@ -5530,8 +5787,6 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+         dump_memory_statistics();
+     }
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+-
+     if (status == STATUS_SUCCESS)
+     {
+         *ret = base;
+@@ -5543,6 +5798,20 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     return status;
+ }
+ 
++static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
++                                         ULONG_PTR limit_low, ULONG_PTR limit_high,
++                                         ULONG_PTR align, ULONG attributes )
++{
++    sigset_t sigset;
++    NTSTATUS status;
++
++    virtual_enter_write_section( &sigset );
++    status = allocate_virtual_memory_locked( ret, size_ptr, type, protect,
++                                             limit_low, limit_high, align, attributes );
++    virtual_leave_write_section( &sigset );
++    return status;
++}
++
+ 
+ /***********************************************************************
+  *             NtAllocateVirtualMemory   (NTDLL.@)
+@@ -5784,7 +6053,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+     if (size) size = ROUND_SIZE( addr, size, page_mask );
+     base = ROUND_ADDR( addr, page_mask );
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+ 
+     /* avoid freeing the DOS area when a broken app passes a NULL pointer */
+     if (!base)
+@@ -5831,7 +6100,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+     }
+ 
+     dump_memory_statistics();
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -5886,7 +6155,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+     size = ROUND_SIZE( addr, size, page_mask );
+     base = ROUND_ADDR( addr, page_mask );
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+ 
+     if ((view = find_view( base, size )))
+     {
+@@ -5929,7 +6198,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T
+ 
+     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ 
+     if (status == STATUS_SUCCESS)
+     {
+@@ -6030,7 +6299,7 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+ 
+     /* Find the view containing the address */
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+     view = get_memory_region_size( base, &alloc_base, &alloc_end, &fake_reserved );
+ 
+     /* Fill the info structure */
+@@ -6070,7 +6339,7 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
+         else if (view->protect & (SEC_FILE | SEC_RESERVE | SEC_COMMIT)) info->Type = MEM_MAPPED;
+         else info->Type = MEM_PRIVATE;
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -6142,7 +6411,7 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
+ 
+     if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+ 
+     if ((view = get_memory_region_size( base, &region_start, &region_end, &fake_reserved )))
+     {
+@@ -6169,7 +6438,7 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
+     {
+         if (!fake_reserved)
+         {
+-            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++            virtual_leave_read_section( &sigset );
+             return STATUS_INVALID_ADDRESS;
+         }
+         info->AllocationBase = region_start;
+@@ -6179,7 +6448,7 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
+         info->CommitSize = 0;
+     }
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+ 
+     if (res_len) *res_len = sizeof(*info);
+     return STATUS_SUCCESS;
+@@ -6371,7 +6640,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
+     start = ref[0].addr;
+     end = ref[count - 1].addr + page_size;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     init_fill_working_set_info_data( &data, end );
+ 
+     view = find_view_range( start, end - start );
+@@ -6402,7 +6671,7 @@ static NTSTATUS get_working_set_ex( HANDLE process, LPCVOID addr,
+ 
+     free_fill_working_set_info_data( &data );
+     if (ref != ref_buffer) free( ref );
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+ 
+     if (res_len)
+         *res_len = len;
+@@ -6895,7 +7164,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+         return status;
+     }
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     if (!(view = find_view( addr, 0 )) || is_view_valloc( view )) goto done;
+ 
+     if (flags & MEM_PRESERVE_PLACEHOLDER && !(view->protect & VPROT_PLACEHOLDER))
+@@ -6911,7 +7180,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+         {
+             TRACE( "not freeing in-use builtin %p\n", view->base );
+             builtin->refcount--;
+-            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++            virtual_leave_write_section( &sigset );
+             return STATUS_SUCCESS;
+         }
+     }
+@@ -6934,7 +7203,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+     }
+     else FIXME( "failed to unmap %p %x\n", view->base, status );
+ done:
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -7086,7 +7355,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+         return result.virtual_flush.status;
+     }
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+     if (!(view = find_view( addr, *size_ptr ))) status = STATUS_INVALID_PARAMETER;
+     else
+     {
+@@ -7097,7 +7366,7 @@ NTSTATUS WINAPI NtFlushVirtualMemory( HANDLE process, LPCVOID *addr_ptr,
+             status = STATUS_NOT_MAPPED_DATA;
+ #endif
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+     return status;
+ }
+ 
+@@ -7124,7 +7393,22 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+     TRACE( "%p %x %p-%p %p %lu\n", process, flags, base, (char *)base + size,
+            addresses, *count );
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (use_kernel_writewatch && !enable_write_exceptions)
++    {
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++        pthread_rwlock_rdlock( &ww_rwlock );
++        if (ww_contains( base, size ))
++        {
++            kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
++            *granularity = page_size;
++        }
++        else status = STATUS_INVALID_PARAMETER;
++        pthread_rwlock_unlock( &ww_rwlock );
++        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++        return status;
++    }
++
++    virtual_enter_read_section( &sigset );
+ 
+     if (is_write_watch_range( base, size ))
+     {
+@@ -7147,16 +7431,18 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+         if (flags & WRITE_WATCH_FLAG_RESET && (enable_write_exceptions || !use_kernel_writewatch))
+         {
+             if (use_kernel_writewatch)
+-                set_page_vprot_exec_write_protect( base, size );
+-            else
+-                set_page_vprot_bits( base, size, VPROT_WRITEWATCH, 0 );
+-            mprotect_range( base, size, 0, 0 );
++            {
++                if (set_page_vprot_exec_write_protect( base, size ))
++                    mprotect_range( base, size, 0, 0 );
++            }
++            else if (set_page_vprot_bits_atomic( base, size, VPROT_WRITEWATCH, 0 ))
++                mprotect_range( base, size, 0, 0 );
+         }
+         *granularity = page_size;
+     }
+     else status = STATUS_INVALID_PARAMETER;
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+     return status;
+ }
+ 
+@@ -7177,14 +7463,27 @@ NTSTATUS WINAPI NtResetWriteWatch( HANDLE process, PVOID base, SIZE_T size )
+ 
+     if (!size) return STATUS_INVALID_PARAMETER;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (use_kernel_writewatch && !enable_write_exceptions)
++    {
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++        pthread_rwlock_rdlock( &ww_rwlock );
++        if (ww_contains( base, size ))
++            kernel_writewatch_reset( base, size );
++        else
++            status = STATUS_INVALID_PARAMETER;
++        pthread_rwlock_unlock( &ww_rwlock );
++        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++        return status;
++    }
++
++    virtual_enter_write_section( &sigset );
+ 
+     if (is_write_watch_range( base, size ))
+         reset_write_watches( base, size );
+     else
+         status = STATUS_INVALID_PARAMETER;
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return status;
+ }
+ 
+@@ -7276,7 +7575,7 @@ NTSTATUS WINAPI NtAreMappedFilesTheSame(PVOID addr1, PVOID addr2)
+ 
+     TRACE("%p %p\n", addr1, addr2);
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_read_section( &sigset );
+ 
+     view1 = find_view( addr1, 0 );
+     view2 = find_view( addr2, 0 );
+@@ -7300,7 +7599,7 @@ NTSTATUS WINAPI NtAreMappedFilesTheSame(PVOID addr1, PVOID addr2)
+         SERVER_END_REQ;
+     }
+ 
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_read_section( &sigset );
+     return status;
+ }
+ 
+@@ -7342,7 +7641,7 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+     sigset_t sigset;
+     NTSTATUS ret = STATUS_SUCCESS;
+ 
+-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_enter_write_section( &sigset );
+     for (i = 0; i < count; i++)
+     {
+         void *base = ROUND_ADDR( addresses[i].VirtualAddress, page_mask );
+@@ -7358,7 +7657,7 @@ static NTSTATUS set_dirty_state_information( ULONG_PTR count, MEMORY_RANGE_ENTRY
+         else if (set_page_vprot_exec_write_protect( base, size ))
+             mprotect_range( base, size, 0, 0 );
+     }
+-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    virtual_leave_write_section( &sigset );
+     return ret;
+ }
+ 
